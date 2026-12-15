@@ -32,11 +32,16 @@ SAM_SEARCH_URL = (
     "https://sam.gov/search/?page=1&pageSize=50&sort=-modifiedDate"
     "&sfm%5BsimpleSearch%5D%5BkeywordRadio%5D=ALL"
     "&sfm%5BsimpleSearch%5D%5BkeywordEditorTextarea%5D="
-    "(darpa OR afrl OR afwerx OR spacewerx OR mda OR isr OR diu OR ussf"
+    # SAM.gov binds OR tighter than AND, so the AND pair must be wrapped or
+    # every standalone term after it gets ANDed with the org list.
+    "((darpa OR afrl OR afwerx OR spacewerx OR mda OR isr OR diu OR ussf"
     " OR ssdp OR rco OR sdacp OR nga OR nro OR nsa OR SpOC OR ssc OR starcom"
-    " OR otti) AND (satellite OR spacecraft OR vleo OR orbital OR orbit"
-    " OR space OR vehicle) OR apfit OR sda OR stratfi OR (space_force)"
-    " OR (Open_Topic)"
+    " OR otti OR GDA OR (GD AND NOT General_Dynamics) OR SBI)"
+    " AND (satellite OR spacecraft OR vleo OR orbital OR orbit"
+    " OR space OR vehicle)) OR apfit OR sda OR stratfi OR (space_force)"
+    " OR (Open_Topic) OR NEEDIPEDIA"
+    " OR (Golden_Dome) OR (GoldenDome) OR (Golden_Dome_for_America)"
+    " OR (Iron_Dome_for_America) OR (Space_Based_Interceptor)"
     "&sfm%5Bstatus%5D%5Bis_active%5D=true"
 )
 
