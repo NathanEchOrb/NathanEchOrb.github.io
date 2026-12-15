@@ -141,7 +141,6 @@ public static class OutputGenerator
 
         // ── Week divider state ─────────────────────────────────────────────
         DateTime? reportMonday = GetReportMonday(outputPath);
-        int numCols = ColumnOrder.Length;
         string? prevWeekLabel = null;
 
         // ── Data rows ──────────────────────────────────────────────────────
@@ -159,55 +158,14 @@ public static class OutputGenerator
                         string weekLabel = GetWeekLabel(entryDt.Value);
                         if (weekLabel != prevWeekLabel)
                         {
-                            html.AppendLine(
-                                $"<tr class=\"week-divider\">" +
-                                $"<td colspan=\"{numCols}\">Week of {weekLabel}</td></tr>");
+                            html.AppendLine(RenderWeekDivider(weekLabel));
                             prevWeekLabel = weekLabel;
                         }
                     }
                 }
             }
 
-            html.AppendLine("<tr>");
-
-            foreach (var col in ColumnOrder)
-            {
-                string value = GetPropertyValue(opp, col.PropertyName);
-                string classAttr = BuildClassAttr(col.PropertyName, col.IsCollapsible);
-
-                // Format date columns
-                if (col.PropertyName is "PostedDate" or "ResponseDeadline")
-                {
-                    value = FormatDateFriendly(value);
-                }
-
-                // Opportunity title with link
-                if (col.PropertyName == "Title" && col.IncludeLink)
-                {
-                    string link = opp.UiLink ?? "";
-                    if (!string.IsNullOrEmpty(link))
-                    {
-                        html.AppendLine(
-                            $"<td{classAttr}><a href=\"{link}\" target=\"_blank\">{value}</a></td>");
-                    }
-                    else
-                    {
-                        html.AppendLine($"<td{classAttr}>{value}</td>");
-                    }
-                }
-                else
-                {
-                    // Truncate long mission text
-                    if (col.PropertyName == "Mission" && value.Length > 300)
-                    {
-                        value = value[..300] + "...";
-                    }
-
-                    html.AppendLine($"<td{classAttr}>{value}</td>");
-                }
-            }
-
-            html.AppendLine("</tr>");
+            html.Append(RenderRow(opp));
         }
 
         // ── Close table, add JavaScript, close body ────────────────────────
@@ -234,6 +192,64 @@ public static class OutputGenerator
 
         return outputPath;
     }
+
+    // ── Row rendering (shared with ReportBackfiller) ───────────────────────
+
+    /// <summary>
+    /// Renders one opportunity as a &lt;tr&gt; block, ending with a newline.
+    /// </summary>
+    internal static string RenderRow(Opportunity opp)
+    {
+        var html = new StringBuilder();
+        html.AppendLine("<tr>");
+
+        foreach (var col in ColumnOrder)
+        {
+            string value = GetPropertyValue(opp, col.PropertyName);
+            string classAttr = BuildClassAttr(col.PropertyName, col.IsCollapsible);
+
+            // Format date columns
+            if (col.PropertyName is "PostedDate" or "ResponseDeadline")
+            {
+                value = FormatDateFriendly(value);
+            }
+
+            // Opportunity title with link
+            if (col.PropertyName == "Title" && col.IncludeLink)
+            {
+                string link = opp.UiLink ?? "";
+                if (!string.IsNullOrEmpty(link))
+                {
+                    html.AppendLine(
+                        $"<td{classAttr}><a href=\"{link}\" target=\"_blank\">{value}</a></td>");
+                }
+                else
+                {
+                    html.AppendLine($"<td{classAttr}>{value}</td>");
+                }
+            }
+            else
+            {
+                // Truncate long mission text
+                if (col.PropertyName == "Mission" && value.Length > 300)
+                {
+                    value = value[..300] + "...";
+                }
+
+                html.AppendLine($"<td{classAttr}>{value}</td>");
+            }
+        }
+
+        html.AppendLine("</tr>");
+        return html.ToString();
+    }
+
+    /// <summary>
+    /// Renders a "Week of ..." divider row (no trailing newline).
+    /// </summary>
+    internal static string RenderWeekDivider(string weekLabel) =>
+        $"<tr class=\"week-divider\">" +
+        $"<td colspan=\"{ColumnOrder.Length}\">Week of {weekLabel}</td></tr>";
 
     // ── Private helpers ────────────────────────────────────────────────────
 
@@ -360,7 +376,7 @@ public static class OutputGenerator
     /// <summary>
     /// Generates a week label like "Jun 1, 2026 — Jun 7, 2026".
     /// </summary>
-    private static string GetWeekLabel(DateTime entryDate)
+    internal static string GetWeekLabel(DateTime entryDate)
     {
         DateTime monday = SnapToMonday(entryDate);
         DateTime sunday = monday.AddDays(6);

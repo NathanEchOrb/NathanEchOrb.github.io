@@ -1,3 +1,4 @@
+using System.Text.Json;
 using PuppeteerSharp;
 
 namespace OpportunityTracker.Pipeline;
@@ -20,8 +21,9 @@ public static class SamGovScraper
         + " OR (Iron_Dome_for_America) OR (Space_Based_Interceptor)"
         + "&sfm%5Bstatus%5D%5Bis_active%5D=true";
 
+    // days <= 0 disables the Updated Date cutoff (used by backfill).
     private const string ScrapeJs = """
-        () => {
+        (days) => {
             var orgs = ['AFRL','RD','RQR','RS','RV','RVB','RVOP','RVSU','RVSV','RVSW',
                 'RX','RY','SB','ARMY','DEVCOM','DARPA','DSO','TTO','DIA','DIU',
                 'FTS International','In-Q-Tel','MDA','DT','DV','NASA','Ames','Goddard',
@@ -32,7 +34,6 @@ public static class SamGovScraper
                 'STARCOM','TAP Lab','USSOCOM','1st JSOAC','NSW','USSPACECOM','afwerx',
                 'rco','nsa','otti'];
 
-            var days = 14;
             var cutoffDate = new Date();
             cutoffDate.setDate(cutoffDate.getDate() - (days + 1));
             cutoffDate.setHours(0, 0, 0, 0);
@@ -66,7 +67,7 @@ public static class SamGovScraper
                     });
                 }
                 var matchedOrgsStr = matchedOrgs.join(', ');
-                if (updatedDate) {
+                if (days > 0 && updatedDate) {
                     var itemDate = new Date(updatedDate);
                     itemDate.setHours(0, 0, 0, 0);
                     if (!isNaN(itemDate.getTime()) && itemDate < cutoffDate) return;
@@ -123,6 +124,120 @@ public static class SamGovScraper
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
         string outputPath = Path.Combine(downloadsDir, fileName);
 
+        await using var browser = await LaunchBrowserAsync(log);
+        await using var page = await browser.NewPageAsync();
+
+        await LoadResultsAsync(page, SearchUrl, log);
+
+        log("Scraping opportunity data...");
+        var html = await page.EvaluateFunctionAsync<string?>(ScrapeJs, 14);
+
+        if (string.IsNullOrEmpty(html))
+        {
+            throw new InvalidOperationException(
+                "No opportunities matched the 14-day filter.");
+        }
+
+        await File.WriteAllTextAsync(outputPath, html);
+        log($"Saved: {fileName}");
+
+        return outputPath;
+    }
+
+    /// <summary>
+    /// Fetches every active notice matching the search across all result pages,
+    /// with no Updated Date cutoff. Also returns each notice's exact last-modified
+    /// time keyed by SAM.gov opportunity ID (the page only shows the date).
+    /// </summary>
+    public static async Task<(List<Opportunity> Opportunities, Dictionary<string, DateTimeOffset> Modified)>
+        FetchAllActiveAsync(Action<string> log)
+    {
+        await using var browser = await LaunchBrowserAsync(log);
+        await using var page = await browser.NewPageAsync();
+
+        // The results page is rendered from SAM.gov's search API; read those
+        // responses for the total result count and the modified timestamps.
+        var apiReads = new List<Task<string>>();
+        page.Response += (_, e) =>
+        {
+            if (e.Response.Url.Contains("/sgs/v1/search/") && e.Response.Ok)
+                lock (apiReads) apiReads.Add(e.Response.TextAsync());
+        };
+
+        var opportunities = new List<Opportunity>();
+        var seenIds = new HashSet<string>();
+        var modified = new Dictionary<string, DateTimeOffset>();
+        int totalPages = 1;
+
+        await LoadResultsAsync(page, SearchUrl, log);
+
+        for (int pageNum = 1; pageNum <= totalPages; pageNum++)
+        {
+            // SAM.gov resets a page number given in the URL back to page 1,
+            // so later pages are reached with the Next button instead.
+            if (pageNum > 1)
+            {
+                log($"Loading results page {pageNum}...");
+                var nextResults = page.WaitForResponseAsync(
+                    r => r.Url.Contains("/sgs/v1/search/") && r.Url.Contains($"&page={pageNum - 1}&"),
+                    new WaitForOptions { Timeout = 60_000 });
+                await page.ClickAsync("#bottomPagination-nextPage");
+                await nextResults;
+                await Task.Delay(3000);
+            }
+
+            var html = await page.EvaluateFunctionAsync<string?>(ScrapeJs, 0);
+            if (!string.IsNullOrEmpty(html))
+            {
+                foreach (var opp in HtmlIngestor.ParseHtmlContent(html))
+                {
+                    if (seenIds.Add(opp.SolicitationNumber))
+                        opportunities.Add(opp);
+                }
+            }
+
+            Task<string>[] reads;
+            lock (apiReads) { reads = [.. apiReads]; apiReads.Clear(); }
+            foreach (string body in await Task.WhenAll(reads))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(body);
+                    var root = doc.RootElement;
+                    if (root.TryGetProperty("page", out var pg)
+                        && pg.TryGetProperty("totalElements", out var total))
+                    {
+                        totalPages = Math.Clamp((total.GetInt32() + PageSize - 1) / PageSize,
+                                                totalPages, MaxPages);
+                    }
+                    if (root.TryGetProperty("_embedded", out var emb)
+                        && emb.TryGetProperty("results", out var results))
+                    {
+                        foreach (var r in results.EnumerateArray())
+                        {
+                            if (r.TryGetProperty("_id", out var id)
+                                && r.TryGetProperty("modifiedDate", out var mod)
+                                && DateTimeOffset.TryParse(mod.GetString(), out var dt))
+                            {
+                                modified[id.GetString()!] = dt;
+                            }
+                        }
+                    }
+                }
+                catch (JsonException) { }
+            }
+
+            log($"Page {pageNum}/{totalPages}: {opportunities.Count} notices so far.");
+        }
+
+        return (opportunities, modified);
+    }
+
+    private const int PageSize = 50;
+    private const int MaxPages = 20;
+
+    private static async Task<IBrowser> LaunchBrowserAsync(Action<string> log)
+    {
         log("Checking for Chrome/Edge...");
         string? browserPath = FindBrowser();
         if (browserPath == null)
@@ -140,11 +255,13 @@ public static class SamGovScraper
             Args = ["--no-sandbox", "--disable-gpu"],
         };
 
-        await using var browser = await Puppeteer.LaunchAsync(launchOptions);
-        await using var page = await browser.NewPageAsync();
+        return await Puppeteer.LaunchAsync(launchOptions);
+    }
 
+    private static async Task LoadResultsAsync(IPage page, string url, Action<string> log)
+    {
         log("Navigating to SAM.gov search...");
-        await page.GoToAsync(SearchUrl, new NavigationOptions
+        await page.GoToAsync(url, new NavigationOptions
         {
             WaitUntil = [WaitUntilNavigation.DOMContentLoaded],
             Timeout = 60_000,
@@ -163,20 +280,6 @@ public static class SamGovScraper
                 "Timed out waiting for SAM.gov results. "
                 + "The page may require login or have changed layout.");
         }
-
-        log("Scraping opportunity data...");
-        var html = await page.EvaluateFunctionAsync<string?>(ScrapeJs);
-
-        if (string.IsNullOrEmpty(html))
-        {
-            throw new InvalidOperationException(
-                "No opportunities matched the 14-day filter.");
-        }
-
-        await File.WriteAllTextAsync(outputPath, html);
-        log($"Saved: {fileName}");
-
-        return outputPath;
     }
 
     private static string? FindBrowser()

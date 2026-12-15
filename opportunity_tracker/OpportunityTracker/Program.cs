@@ -42,6 +42,9 @@ static class Program
         Log("=== Headless mode ===");
         Log($"Mode: {mode}, FY: {fiscalYear}, Force: {forceReprocess}");
 
+        if (args.Contains("--backfill", StringComparer.OrdinalIgnoreCase))
+            return RunBackfill(mode, fiscalYear, Log);
+
         string sourcePath;
         string fileName;
 
@@ -108,6 +111,73 @@ static class Program
             Log(ex.StackTrace ?? "");
             return 1;
         }
+    }
+
+    /// <summary>
+    /// Adds active notices matching the current search filter to the published
+    /// weekly reports that cover their last update. Run after changing the filter.
+    /// Mode "preview" edits docs/ without committing.
+    /// </summary>
+    static int RunBackfill(string mode, int fiscalYear, Action<string> Log)
+    {
+        Log("Fetching all active matches from SAM.gov (no date cutoff)...");
+        List<Opportunity> notices;
+        Dictionary<string, DateTimeOffset> modified;
+        try
+        {
+            (notices, modified) = SamGovScraper.FetchAllActiveAsync(Log).GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            Log($"Fetch failed: {ex.Message}");
+            return 1;
+        }
+        Log($"Fetched {notices.Count} active notices.");
+
+        OrganizationResolver resolver;
+        try
+        {
+            resolver = new OrganizationResolver(fiscalYear, fetchLiveBudgets: true);
+        }
+        catch (Exception ex)
+        {
+            Log($"Warning: OrganizationResolver init error: {ex.Message}");
+            resolver = new OrganizationResolver(fiscalYear, fetchLiveBudgets: false);
+        }
+
+        Log("Backfilling published reports...");
+        int added = new ReportBackfiller(Log).Run(notices, modified, PathConfig.PublishDocsDir, opp =>
+        {
+            try
+            {
+                resolver.EnrichOpportunity(opp);
+                PocExtractor.EnrichOpportunity(opp);
+            }
+            catch (Exception ex)
+            {
+                Log($"Warning: Enrichment error for '{opp.Title}': {ex.Message}");
+            }
+        });
+        Log($"Added {added} row(s).");
+
+        if (added == 0 || mode == "preview")
+        {
+            Log("=== Backfill complete (no commit) ===");
+            return 0;
+        }
+
+        var runner = new PipelineRunner(Log);
+        runner.RunGit("add docs/");
+        Log(runner.RunGit("commit -m \"Backfill reports with updated search filter\""));
+
+        if (mode == "push")
+        {
+            Log(runner.RunGit("pull --rebase", timeoutSeconds: 60));
+            Log(runner.RunGit("push", timeoutSeconds: 60));
+        }
+
+        Log("=== Backfill complete ===");
+        return 0;
     }
 
     static string? GetArg(string[] args, string name)
